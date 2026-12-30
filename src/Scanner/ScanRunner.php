@@ -1,0 +1,1085 @@
+<?php
+/**
+ * Time-sliced, resumable scan job.
+ *
+ * @package TowerHound
+ */
+
+namespace TowerHound\Scanner;
+
+use TowerHound\Support\Paths;
+use TowerHound\Support\Schema;
+use TowerHound\Support\Settings;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable WordPress.DB.DirectDatabaseQuery -- own tables, no WordPress API exists for them.
+// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- table names come from Schema::table().
+
+/**
+ * Runs a scan in short slices so it fits shared hosting limits.
+ *
+ * Stages:
+ * 1. inventory  - walk the WordPress tree, update the file index, record added and modified files;
+ * 2. integrity  - compare core files with the official WordPress.org checksums;
+ * 3. signatures - match new or changed files against the signature set;
+ * 4. compare    - record files that disappeared since the previous scan;
+ * 5. done.
+ *
+ * Every slice stops at a time budget and stores its cursor in the scan row. A slice that ends before the scan
+ * does starts the next one with a non-blocking request to the site itself (see dispatch()), so a scan goes on
+ * when nobody has the admin screen open. Where the site cannot reach itself, the open admin screen (AJAX) and
+ * WP-Cron drive the scan instead. A lock option guarantees that only one slice runs at a time.
+ */
+final class ScanRunner {
+
+	const LOCK_OPTION    = 'towerhound_scan_lock';
+	const CRON_HOOK      = 'towerhound_scan_tick';
+	const LOOPBACK       = 'towerhound_scan_next'; // admin-ajax.php action of the request that runs the next slice.
+	const HASH_MAX_BYTES = 67108864; // 64 MB; bigger files are tracked by size and mtime only.
+	const MEDIA_PEEK     = 8192;     // Bytes read from the start and end of an uploaded non-PHP file.
+	const STALE_AFTER    = 1800;     // A running scan without progress for 30 minutes is marked failed.
+
+	/**
+	 * Signature engine (lazy).
+	 *
+	 * @var SignatureEngine|null
+	 */
+	private static $engine = null;
+
+	/**
+	 * Time of the last progress update of this slice.
+	 *
+	 * @var float
+	 */
+	private static $beat = 0.0;
+
+	/**
+	 * File or directory shown as being processed.
+	 *
+	 * @var string
+	 */
+	private static $current = '';
+
+	/**
+	 * Whether the scan was stopped while this slice was running.
+	 *
+	 * @var bool
+	 */
+	private static $stopped = false;
+
+	/**
+	 * Returns the bundled signature engine.
+	 *
+	 * @return SignatureEngine
+	 */
+	public static function engine() {
+		if ( null === self::$engine ) {
+			self::$engine = SignatureEngine::from_file( TOWERHOUND_DIR . 'data/signatures.json' );
+		}
+		return self::$engine;
+	}
+
+	/**
+	 * Starts a scan unless one is already running. Returns the running scan.
+	 *
+	 * @param string $trigger manual, scheduled or cli.
+	 * @return array
+	 */
+	public static function start( $trigger ) {
+		global $wpdb;
+
+		self::expire_stale();
+		$running = Scans::running();
+		if ( $running ) {
+			return $running;
+		}
+
+		$files = esc_sql( Schema::table( 'files' ) );
+		// Until one scan has completed there is no reference to compare with, so no changes are reported.
+		$previous    = Scans::latest( 'completed' );
+		$is_baseline = null === $previous;
+
+		// A new signature set means every file matched with an older set has to be matched again.
+		$rules = self::engine()->version();
+		$wpdb->query( $wpdb->prepare( "UPDATE {$files} SET needs_scan = 1 WHERE scanned_rules <> '' AND scanned_rules <> %s", $rules ) );
+
+		$scan    = Scans::create( $trigger, $is_baseline );
+		$adopted = $previous ? Scans::adopt_changes( $scan['id'], $previous['id'] ) : 0;
+		Scans::save(
+			$scan['id'],
+			array(
+				'state' => array(
+					'queue'    => Paths::scan_roots(),
+					'dir'      => null,
+					'offset'   => 0,
+					'phase'    => 'walk',
+					'adopted'  => $adopted > 0,
+					'expected' => $previous ? $previous['files_indexed'] : 0,
+					'token'    => wp_generate_password( 32, false ),
+				),
+			)
+		);
+		self::schedule_tick( 15 );
+		$scan = Scans::get( $scan['id'] );
+		if ( 'cli' !== $trigger ) {
+			self::dispatch( $scan );
+		}
+		return $scan;
+	}
+
+	/**
+	 * Marks a running scan without progress as failed, so that it is not shown as running forever.
+	 */
+	public static function expire_stale() {
+		$running = Scans::running();
+		if ( $running && ( time() - $running['updated_at'] ) >= self::STALE_AFTER ) {
+			Scans::save_running(
+				$running['id'],
+				array(
+					'status'      => 'failed',
+					'finished_at' => time(),
+					'notes'       => __( 'The scan stopped making progress and was abandoned.', 'towerhound' ),
+				)
+			);
+		}
+	}
+
+	/**
+	 * Starts the next slice with a request to the site itself, without waiting for the answer.
+	 *
+	 * The request carries no login. It is authorized by a random token that exists only while this scan runs,
+	 * and all it can do is continue the scan that an administrator, WP-Cron or WP-CLI started.
+	 *
+	 * @param array $scan Running scan.
+	 */
+	private static function dispatch( array $scan ) {
+		if ( empty( $scan['state']['token'] ) ) {
+			return;
+		}
+		wp_remote_post(
+			admin_url( 'admin-ajax.php' ),
+			array(
+				'timeout'   => 0.01,
+				'blocking'  => false,
+				'sslverify' => apply_filters( 'https_local_ssl_verify', false ), // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress core filter for requests to the own site.
+				'body'      => array(
+					'action' => self::LOOPBACK,
+					'token'  => $scan['state']['token'],
+				),
+			)
+		);
+	}
+
+	/**
+	 * Handles the request sent by dispatch(): runs one slice.
+	 */
+	public static function loopback() {
+		$token = isset( $_POST['token'] ) && is_string( $_POST['token'] ) ? sanitize_text_field( wp_unslash( $_POST['token'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- authorized by the token of the running scan, there is no user session.
+		$scan  = Scans::running();
+		if ( ! $scan || empty( $scan['state']['token'] ) || ! hash_equals( $scan['state']['token'], $token ) ) {
+			wp_die( '', '', array( 'response' => 403 ) );
+		}
+		ignore_user_abort( true );
+		if ( ! $scan['background'] ) {
+			Scans::save_running( $scan['id'], array( 'background' => 1 ) );
+		}
+		self::tick( self::budget( 20 ) );
+		wp_die( '', '', array( 'response' => 200 ) );
+	}
+
+	/**
+	 * Stops the running scan. A slice that is working right now notices it within a second and ends after the
+	 * file it is reading. Findings and changes of earlier scans stay as they are.
+	 *
+	 * @return bool
+	 */
+	public static function cancel() {
+		$running = Scans::running();
+		if ( ! $running ) {
+			return false;
+		}
+		Scans::save_running(
+			$running['id'],
+			array(
+				'status'      => 'cancelled',
+				'finished_at' => time(),
+			)
+		);
+		wp_clear_scheduled_hook( self::CRON_HOOK );
+		return true;
+	}
+
+	/**
+	 * WP-Cron callback: runs one slice and schedules the next one while the scan is running.
+	 */
+	public static function cron_tick() {
+		// Scheduled first: if this slice dies or finds the lock taken, the next event still picks the scan up.
+		if ( Scans::running() ) {
+			self::schedule_tick( 60 );
+		}
+		self::tick( self::budget( 20 ) );
+	}
+
+	/**
+	 * Runs one slice of the running scan.
+	 *
+	 * @param float $budget Seconds the slice may run.
+	 * @return array|null The scan after the slice, or null when no scan is running. The key "busy" is set when
+	 *                    another slice was running and nothing was done.
+	 */
+	public static function tick( $budget ) {
+		$scan = Scans::running();
+		if ( ! $scan ) {
+			return null;
+		}
+		if ( ! self::lock( (int) ceil( $budget ) + 60 ) ) {
+			$scan['busy'] = true;
+			return $scan;
+		}
+		self::$beat    = 0.0;
+		self::$current = isset( $scan['progress']['current'] ) ? (string) $scan['progress']['current'] : '';
+		self::$stopped = false;
+
+		// Large PHP files are tokenized for the code-scope signatures; allow what WordPress allows its admin.
+		wp_raise_memory_limit( 'towerhound_scan' );
+
+		$deadline = microtime( true ) + $budget;
+		try {
+			$scan = self::run_stages( $scan, $deadline );
+		} catch ( \Throwable $e ) {
+			Scans::save_running(
+				$scan['id'],
+				array(
+					'status'      => 'failed',
+					'finished_at' => time(),
+					/* translators: %s: error message. */
+					'notes'       => sprintf( __( 'Scan failed: %s', 'towerhound' ), $e->getMessage() ),
+				)
+			);
+			$scan = Scans::get( $scan['id'] );
+		}
+		self::unlock();
+
+		if ( $scan && 'running' === $scan['status'] ) {
+			self::schedule_tick( 60 );
+			if ( ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+				self::dispatch( $scan );
+			}
+		}
+		return $scan;
+	}
+
+	/**
+	 * Whether the slice has to end now: the time budget is used up or the scan was stopped. Also publishes the
+	 * progress about once per second.
+	 *
+	 * @param array  $scan     Scan row.
+	 * @param float  $deadline microtime() deadline.
+	 * @param string $current  Stored path that is processed next.
+	 * @return bool
+	 */
+	private static function out_of_time( array $scan, $deadline, $current = '' ) {
+		$now = microtime( true );
+		if ( '' !== $current ) {
+			self::$current = $current;
+		}
+		if ( $now - self::$beat >= 1 ) {
+			self::$beat    = $now;
+			self::$stopped = ! Scans::beat(
+				$scan['id'],
+				array(
+					'files_indexed' => $scan['files_indexed'],
+					'files_scanned' => $scan['files_scanned'],
+					'findings_new'  => $scan['findings_new'],
+					'current'       => self::$current,
+				)
+			);
+		}
+		return self::$stopped || $now >= $deadline;
+	}
+
+	/**
+	 * Time budget for a slice, kept below max_execution_time.
+	 *
+	 * @param int $preferred Preferred seconds.
+	 * @return int
+	 */
+	public static function budget( $preferred ) {
+		$max = (int) ini_get( 'max_execution_time' );
+		if ( $max > 0 ) {
+			$preferred = min( $preferred, max( 2, $max - 10 ) );
+		}
+		return $preferred;
+	}
+
+	/**
+	 * Runs stages until the deadline or the end of the scan.
+	 *
+	 * @param array $scan     Scan row.
+	 * @param float $deadline microtime() deadline.
+	 * @return array
+	 */
+	private static function run_stages( array $scan, $deadline ) {
+		while ( ! self::out_of_time( $scan, $deadline ) && 'running' === $scan['status'] ) {
+			switch ( $scan['stage'] ) {
+				case 'inventory':
+					$scan = self::stage_inventory( $scan, $deadline );
+					break;
+				case 'integrity':
+					$scan = self::stage_integrity( $scan, $deadline );
+					break;
+				case 'signatures':
+					$scan = self::stage_signatures( $scan, $deadline );
+					break;
+				case 'compare':
+					$scan = self::stage_compare( $scan, $deadline );
+					break;
+				default:
+					$scan = self::finish( $scan );
+			}
+			Scans::save_running(
+				$scan['id'],
+				array_intersect_key(
+					$scan,
+					array_flip( array( 'stage', 'status', 'finished_at', 'files_indexed', 'files_scanned', 'files_added', 'files_modified', 'files_deleted', 'findings_new', 'notes', 'state' ) )
+				)
+			);
+		}
+		// The row is the truth: the scan may have been stopped from another request in the meantime.
+		$fresh = Scans::get( $scan['id'] );
+		return $fresh ? $fresh : $scan;
+	}
+
+	/**
+	 * Inventory stage: walks directories and updates the file index.
+	 *
+	 * @param array $scan     Scan row.
+	 * @param float $deadline Deadline.
+	 * @return array
+	 */
+	private static function stage_inventory( array $scan, $deadline ) {
+		$state = $scan['state'];
+
+		while ( ! self::out_of_time( $scan, $deadline, (string) $state['dir'] ) ) {
+			if ( null === $state['dir'] ) {
+				if ( empty( $state['queue'] ) ) {
+					$scan['stage']  = 'integrity';
+					$state['phase'] = 'checksums';
+					break;
+				}
+				$state['dir']         = array_shift( $state['queue'] );
+				$state['offset']      = 0;
+				$state['queued_upto'] = 0;
+			}
+			if ( ! self::walk_dir( $scan, $state, $deadline ) ) {
+				break;
+			}
+			$state['dir'] = null;
+		}
+
+		$scan['state'] = $state;
+		return $scan;
+	}
+
+	/**
+	 * Processes one directory from the saved offset. Returns true when the directory is finished.
+	 *
+	 * @param array $scan     Scan row (counters are updated).
+	 * @param array $state    Scan state (queue and offset are updated).
+	 * @param float $deadline Deadline.
+	 * @return bool
+	 */
+	private static function walk_dir( array &$scan, array &$state, $deadline ) {
+		global $wpdb;
+		$table   = esc_sql( Schema::table( 'files' ) );
+		$dir_rel = $state['dir'];
+		$dir_abs = '' === $dir_rel ? untrailingslashit( Paths::root() ) : Paths::abs( $dir_rel );
+
+		$entries = @scandir( $dir_abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- unreadable directories (open_basedir, permissions) are skipped.
+		if ( false === $entries ) {
+			return true;
+		}
+		$entries  = array_values( array_diff( $entries, array( '.', '..' ) ) );
+		$excluded = (array) Settings::get( 'scan_exclude' );
+		$files    = array();
+
+		// When a directory is resumed, subdirectories before "queued_upto" are already in the queue.
+		$queued_upto = isset( $state['queued_upto'] ) ? (int) $state['queued_upto'] : 0;
+		$count       = count( $entries );
+		for ( $i = $state['offset']; $i < $count; $i++ ) {
+			$name = $entries[ $i ];
+			$rel  = '' === $dir_rel ? $name : $dir_rel . '/' . $name;
+			$abs  = $dir_abs . '/' . $name;
+
+			// Symlinks are not followed: they can point outside the WordPress tree or create loops.
+			if ( is_link( $abs ) || self::is_excluded( $rel, $excluded ) ) {
+				continue;
+			}
+			if ( is_dir( $abs ) ) {
+				if ( $i >= $queued_upto && ! in_array( $name, array( '.git', '.svn', '.hg' ), true ) ) {
+					$state['queue'][] = $rel;
+				}
+				continue;
+			}
+			if ( is_file( $abs ) ) {
+				$files[ $i ] = $rel;
+			}
+		}
+		$state['queued_upto'] = max( $queued_upto, $count );
+
+		// Existing index rows of this directory, fetched in chunks.
+		$known = array();
+		foreach ( array_chunk( array_values( $files ), 200 ) as $chunk ) {
+			$hashes       = array_map( array( Paths::class, 'hash' ), $chunk );
+			$placeholders = implode( ',', array_fill( 0, count( $hashes ), '%s' ) );
+			$rows         = $wpdb->get_results( $wpdb->prepare( "SELECT id, path_hash, size, mtime, sha256 FROM {$table} WHERE path_hash IN ({$placeholders})", $hashes ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- placeholders built above.
+			foreach ( (array) $rows as $row ) {
+				$known[ $row['path_hash'] ] = $row;
+			}
+		}
+
+		$uploads = Paths::uploads_prefix();
+		$seen    = array();
+		$done    = true;
+
+		foreach ( $files as $i => $rel ) {
+			if ( self::out_of_time( $scan, $deadline, $rel ) ) {
+				$state['offset'] = $i;
+				$done            = false;
+				break;
+			}
+			$abs   = Paths::abs( $rel );
+			$hash  = Paths::hash( $rel );
+			$size  = (int) @filesize( $abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- file may vanish during the scan.
+			$mtime = (int) @filemtime( $abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- file may vanish during the scan.
+			$type  = FileTypes::classify( $rel, $uploads );
+			++$scan['files_indexed'];
+
+			if ( ! isset( $known[ $hash ] ) ) {
+				$sha = self::sha256( $abs, $size );
+				$wpdb->insert(
+					$table,
+					array(
+						'path_hash'  => $hash,
+						'path'       => $rel,
+						'size'       => $size,
+						'mtime'      => $mtime,
+						'sha256'     => $sha,
+						'seen_scan'  => $scan['id'],
+						'needs_scan' => null === $type ? 0 : 1,
+					),
+					array( '%s', '%s', '%d', '%d', '%s', '%d', '%d' )
+				);
+				if ( ! $scan['is_baseline'] ) {
+					self::change( $scan, $rel, 'added', $size, 0, $sha, '', $mtime );
+				}
+				continue;
+			}
+
+			$row = $known[ $hash ];
+			if ( (int) $row['size'] === $size && (int) $row['mtime'] === $mtime ) {
+				$seen[] = (int) $row['id'];
+				continue;
+			}
+
+			$sha     = self::sha256( $abs, $size );
+			$changed = ( '' !== $sha && '' !== $row['sha256'] ) ? ( $sha !== $row['sha256'] ) : true;
+			$update  = array(
+				'size'      => $size,
+				'mtime'     => $mtime,
+				'sha256'    => $sha,
+				'seen_scan' => $scan['id'],
+			);
+			if ( $changed ) {
+				$update['needs_scan'] = null === $type ? 0 : 1;
+				self::change( $scan, $rel, 'modified', $size, (int) $row['size'], $sha, $row['sha256'], $mtime );
+			}
+			$wpdb->update( $table, $update, array( 'id' => (int) $row['id'] ) );
+		}
+
+		foreach ( array_chunk( $seen, 500 ) as $chunk ) {
+			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET seen_scan = %d WHERE id IN ({$placeholders})", array_merge( array( $scan['id'] ), $chunk ) ) ); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- placeholders built above.
+		}
+
+		if ( $done ) {
+			$state['offset'] = 0;
+		}
+		return $done;
+	}
+
+	/**
+	 * Records a file change and counts it.
+	 *
+	 * @param array  $scan    Scan row (counters are updated).
+	 * @param string $path    Stored path.
+	 * @param string $type    added, modified or deleted.
+	 * @param int    $size    Current size.
+	 * @param int    $old     Previous size.
+	 * @param string $sha     Current hash.
+	 * @param string $old_sha Previous hash.
+	 * @param int    $mtime   Modification time.
+	 */
+	private static function change( array &$scan, $path, $type, $size, $old, $sha, $old_sha, $mtime ) {
+		if ( ! empty( $scan['state']['adopted'] ) ) {
+			Scans::merge_change( $scan['id'], $path, $type, $size, $old, $sha, $old_sha, $mtime );
+		} else {
+			Scans::add_change( $scan['id'], $path, $type, $size, $old, $sha, $old_sha, $mtime );
+		}
+		++$scan[ 'files_' . $type ];
+	}
+
+	/**
+	 * Compare stage: records index rows that this scan did not see as deleted.
+	 *
+	 * @param array $scan     Scan row.
+	 * @param float $deadline Deadline.
+	 * @return array
+	 */
+	private static function stage_compare( array $scan, $deadline ) {
+		global $wpdb;
+		$table = esc_sql( Schema::table( 'files' ) );
+
+		while ( ! self::out_of_time( $scan, $deadline ) ) {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, path_hash, path, size, sha256, mtime FROM {$table} WHERE seen_scan <> %d ORDER BY id LIMIT 200", $scan['id'] ), ARRAY_A );
+			if ( empty( $rows ) ) {
+				$scan['stage'] = 'done';
+				break;
+			}
+			$ids = array();
+			foreach ( $rows as $row ) {
+				if ( ! $scan['is_baseline'] ) {
+					self::change( $scan, $row['path'], 'deleted', 0, (int) $row['size'], '', $row['sha256'], (int) $row['mtime'] );
+				}
+				Findings::resolve_deleted_path( $row['path_hash'] );
+				$ids[] = (int) $row['id'];
+			}
+			$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+			$wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE id IN ({$placeholders})", $ids ) ); // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- placeholders built above.
+		}
+		return $scan;
+	}
+
+	/**
+	 * Integrity stage: compares core files with the official checksums.
+	 *
+	 * Outcomes per file (see CoreIntegrity):
+	 * - official, also after undoing line ending or byte order mark changes: no finding, not pattern-scanned;
+	 * - listed but different: "core.modified" (high), pattern-scanned;
+	 * - listed but unreadable: "core.unverified" (low), because nothing is known about its content;
+	 * - not listed but identical to an official file (a stray copy): no finding;
+	 * - not listed: "core.unknown_file" in wp-admin/wp-includes, high for PHP, medium for server
+	 *   configuration, low for other files (they cannot run code), and "core.unknown_root_php" in the root.
+	 *
+	 * Without checksums for the installed version nothing is reported and the scan notes say why.
+	 *
+	 * @param array $scan     Scan row.
+	 * @param float $deadline Deadline.
+	 * @return array
+	 */
+	private static function stage_integrity( array $scan, $deadline ) {
+		global $wpdb;
+		$state = $scan['state'];
+		$sets  = CoreChecksums::sets();
+
+		if ( empty( $sets ) ) {
+			$scan['notes'] = self::append_note( $scan['notes'], __( 'Core file integrity was not checked: WordPress.org checksums for this version could not be loaded.', 'towerhound' ) );
+			$scan['stage'] = 'signatures';
+			$scan['state'] = self::signature_state( $state, $scan['id'] );
+			return $scan;
+		}
+
+		$integrity = new CoreIntegrity( $sets );
+		$table     = esc_sql( Schema::table( 'files' ) );
+		$cursor    = isset( $state['int_cursor'] ) ? (int) $state['int_cursor'] : 0;
+		$uploads   = Paths::uploads_prefix();
+
+		while ( ! self::out_of_time( $scan, $deadline ) ) {
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT id, path, sha256, needs_scan FROM {$table} WHERE id > %d AND seen_scan = %d AND (path LIKE %s OR path LIKE %s OR path NOT LIKE %s) ORDER BY id LIMIT 300",
+					$cursor,
+					$scan['id'],
+					'wp-admin/%',
+					'wp-includes/%',
+					'%/%'
+				),
+				ARRAY_A
+			);
+			if ( empty( $rows ) ) {
+				self::check_missing_core( $scan, $integrity, $state );
+				$scan['notes'] = self::append_note( $scan['notes'], self::bulk_modification_note( $state ) );
+				Findings::resolve_unconfirmed( Findings::CATEGORY_INTEGRITY, $scan['id'] );
+				$state['core_checked'] = true;
+				$scan['stage']         = 'signatures';
+				$scan['state']         = self::signature_state( $state, $scan['id'] );
+				return $scan;
+			}
+
+			foreach ( $rows as $row ) {
+				$cursor  = (int) $row['id'];
+				$path    = $row['path'];
+				$check   = self::check_core_file( $integrity, $path, $uploads );
+				$is_php  = FileTypes::PHP === FileTypes::classify( $path, $uploads );
+				$verdict = $check['verdict'];
+
+				if ( CoreIntegrity::OK === $verdict ) {
+					// An official, unmodified core file is never pattern-scanned. If it changed since the last scan
+					// (for example a modified file was restored), findings from its earlier content are closed.
+					if ( (int) $row['needs_scan'] ) {
+						$wpdb->update( $table, array( 'needs_scan' => 0 ), array( 'id' => $cursor ) );
+						Findings::resolve_stale_for_path( $path, $scan['id'] );
+					}
+				} elseif ( '' !== $check['rule'] ) {
+					self::record( $scan, $path, Findings::CATEGORY_INTEGRITY, $check['rule'], $check['severity'], $row['sha256'] );
+					$state[ 'int_' . $verdict ] = ( isset( $state[ 'int_' . $verdict ] ) ? (int) $state[ 'int_' . $verdict ] : 0 ) + 1;
+					if ( CoreIntegrity::MODIFIED === $verdict ) {
+						$wpdb->update( $table, array( 'needs_scan' => 1 ), array( 'id' => $cursor ) );
+					}
+				}
+
+				if ( $is_php && $integrity->is_listed( $path ) ) {
+					$state['int_php_listed']   = ( isset( $state['int_php_listed'] ) ? (int) $state['int_php_listed'] : 0 ) + 1;
+					$state['int_php_modified'] = ( isset( $state['int_php_modified'] ) ? (int) $state['int_php_modified'] : 0 ) + ( CoreIntegrity::MODIFIED === $verdict ? 1 : 0 );
+				}
+			}
+			$state['int_cursor'] = $cursor;
+		}
+
+		$scan['state'] = $state;
+		return $scan;
+	}
+
+	/**
+	 * Checks one file against the official checksums.
+	 *
+	 * @param CoreIntegrity $integrity Checksums.
+	 * @param string        $path      Stored path.
+	 * @param string        $uploads   Uploads prefix.
+	 * @return array {verdict, rule, severity}. The verdict is empty for files that are not part of the check, the
+	 *               rule is empty when there is nothing to report.
+	 */
+	private static function check_core_file( CoreIntegrity $integrity, $path, $uploads ) {
+		$type    = FileTypes::classify( $path, $uploads );
+		$is_php  = FileTypes::PHP === $type;
+		$in_core = 0 === strpos( $path, 'wp-admin/' ) || 0 === strpos( $path, 'wp-includes/' );
+		$result  = array(
+			'verdict'  => '',
+			'rule'     => '',
+			'severity' => '',
+		);
+
+		// Only core directories and the root are checked. Root files other than PHP are not part of the check
+		// (robots.txt, sitemaps, verification files).
+		if ( ! $in_core && ( false !== strpos( $path, '/' ) || ( ! $is_php && ! $integrity->is_listed( $path ) ) ) ) {
+			return $result;
+		}
+
+		$result['verdict'] = $integrity->verify( $path, Paths::abs( $path ) );
+		if ( CoreIntegrity::MODIFIED === $result['verdict'] ) {
+			$result['rule']     = 'core.modified';
+			$result['severity'] = 'high';
+		} elseif ( CoreIntegrity::UNREADABLE === $result['verdict'] ) {
+			$result['rule']     = 'core.unverified';
+			$result['severity'] = 'low';
+		} elseif ( CoreIntegrity::UNKNOWN === $result['verdict'] && $in_core ) {
+			$result['rule']     = 'core.unknown_file';
+			$result['severity'] = self::unknown_file_severity( $type );
+		} elseif ( CoreIntegrity::UNKNOWN === $result['verdict'] && $is_php && 'wp-config.php' !== $path ) {
+			$result['rule']     = 'core.unknown_root_php';
+			$result['severity'] = 'medium';
+		}
+		return $result;
+	}
+
+	/**
+	 * Severity of an unknown file in wp-admin or wp-includes: PHP can run code, server configuration can
+	 * change how code runs, anything else is only stored there.
+	 *
+	 * @param string|null $type FileTypes constant.
+	 * @return string
+	 */
+	private static function unknown_file_severity( $type ) {
+		if ( FileTypes::PHP === $type ) {
+			return 'high';
+		}
+		return FileTypes::SERVER === $type ? 'medium' : 'low';
+	}
+
+	/**
+	 * Scan note when most core PHP files differ from the checksums.
+	 *
+	 * The findings keep their severity: a mass rewrite of PHP files is also what file-infecting malware does.
+	 * The note tells the reader what else causes this pattern, so the findings are checked rather than
+	 * dismissed or trusted blindly.
+	 *
+	 * @param array $state Scan state.
+	 * @return string Empty when the pattern is not present.
+	 */
+	private static function bulk_modification_note( array $state ) {
+		$listed   = isset( $state['int_php_listed'] ) ? (int) $state['int_php_listed'] : 0;
+		$modified = isset( $state['int_php_modified'] ) ? (int) $state['int_php_modified'] : 0;
+		if ( $modified < 50 || $modified * 2 < $listed ) {
+			return '';
+		}
+		return sprintf(
+			/* translators: 1: number of modified core PHP files, 2: number of core PHP files checked. */
+			__( '%1$d of %2$d WordPress core PHP files differ from the official checksums. Changes this widespread come from malware that rewrites every PHP file, or from a tool that rewrote the files (deployment, backup restore, encoding conversion). Compare one of the files with the copy in the official WordPress package before ignoring these findings.', 'towerhound' ),
+			$modified,
+			$listed
+		);
+	}
+
+	/**
+	 * Reports core files that every checksum set lists but that are missing on disk.
+	 *
+	 * @param array         $scan      Scan row.
+	 * @param CoreIntegrity $integrity Checksums.
+	 * @param array         $state     Scan state (the number of missing files is stored).
+	 */
+	private static function check_missing_core( array &$scan, CoreIntegrity $integrity, array &$state ) {
+		$state['int_missing'] = 0;
+		foreach ( $integrity->required_paths() as $path ) {
+			// Bundled themes and plugins under wp-content may be removed or updated legitimately.
+			if ( 0 === strpos( $path, 'wp-content/' ) ) {
+				continue;
+			}
+			if ( ! file_exists( Paths::abs( $path ) ) ) {
+				self::record( $scan, $path, Findings::CATEGORY_INTEGRITY, 'core.missing', 'medium', '' );
+				++$state['int_missing'];
+			}
+		}
+	}
+
+	/**
+	 * Initial state of the signatures stage.
+	 *
+	 * @param array $state   Current state.
+	 * @param int   $scan_id Scan ID.
+	 * @return array
+	 */
+	private static function signature_state( array $state, $scan_id ) {
+		global $wpdb;
+		$table               = esc_sql( Schema::table( 'files' ) );
+		$state['phase']      = 'signatures';
+		$state['sig_cursor'] = 0;
+		$state['sig_total']  = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE needs_scan = 1 AND seen_scan = %d", $scan_id ) );
+		return $state;
+	}
+
+	/**
+	 * Signatures stage: matches new or changed files.
+	 *
+	 * @param array $scan     Scan row.
+	 * @param float $deadline Deadline.
+	 * @return array
+	 */
+	private static function stage_signatures( array $scan, $deadline ) {
+		global $wpdb;
+		$state   = $scan['state'];
+		$table   = esc_sql( Schema::table( 'files' ) );
+		$cursor  = isset( $state['sig_cursor'] ) ? (int) $state['sig_cursor'] : 0;
+		$engine  = self::engine();
+		$rules   = $engine->version();
+		$uploads = Paths::uploads_prefix();
+		$max     = (int) Settings::get( 'scan_max_file_mb' ) * 1048576;
+
+		while ( ! self::out_of_time( $scan, $deadline ) ) {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, path, size, sha256 FROM {$table} WHERE needs_scan = 1 AND seen_scan = %d AND id > %d ORDER BY id LIMIT 100", $scan['id'], $cursor ), ARRAY_A );
+			if ( empty( $rows ) ) {
+				$scan['stage'] = 'compare';
+				break;
+			}
+			foreach ( $rows as $row ) {
+				if ( self::out_of_time( $scan, $deadline, $row['path'] ) ) {
+					break 2;
+				}
+				$cursor = (int) $row['id'];
+				self::scan_file( $scan, $row, $engine, $uploads, $max );
+				$wpdb->update(
+					$table,
+					array(
+						'needs_scan'    => 0,
+						'scanned_rules' => $rules,
+					),
+					array( 'id' => $cursor )
+				);
+				++$scan['files_scanned'];
+			}
+			$state['sig_cursor'] = $cursor;
+		}
+
+		$state['sig_cursor'] = $cursor;
+		$scan['state']       = $state;
+		return $scan;
+	}
+
+	/**
+	 * Scans one file and records its findings.
+	 *
+	 * @param array           $scan    Scan row (counters are updated).
+	 * @param array           $row     Index row.
+	 * @param SignatureEngine $engine  Engine.
+	 * @param string          $uploads Uploads prefix.
+	 * @param int             $max     Maximum bytes to read for pattern matching.
+	 */
+	private static function scan_file( array &$scan, array $row, SignatureEngine $engine, $uploads, $max ) {
+		foreach ( self::match_file( $row['path'], (int) $row['size'], $engine, $uploads, $max ) as $m ) {
+			self::record( $scan, $row['path'], Findings::CATEGORY_FILE, $m['id'], $m['severity'], $row['sha256'], $m['line'], $m['excerpt'] );
+		}
+		Findings::resolve_stale_for_path( $row['path'], $scan['id'] );
+	}
+
+	/**
+	 * Location and signature matches of one file.
+	 *
+	 * @param string          $path    Stored path.
+	 * @param int             $size    File size.
+	 * @param SignatureEngine $engine  Engine.
+	 * @param string          $uploads Uploads prefix.
+	 * @param int             $max     Maximum bytes to read for pattern matching.
+	 * @return array[] List of {id, severity, line, excerpt}.
+	 */
+	private static function match_file( $path, $size, SignatureEngine $engine, $uploads, $max ) {
+		$abs     = Paths::abs( $path );
+		$type    = FileTypes::classify( $path, $uploads );
+		$matches = array();
+		if ( null === $type || ! is_readable( $abs ) ) {
+			return $matches;
+		}
+
+		if ( FileTypes::UPLOADED === $type ) {
+			$content = self::peek( $abs, $size );
+			if ( false === stripos( $content, '<?php' ) ) {
+				return $matches;
+			}
+			$matches[] = self::location_match( 'location.php_in_media', 'high' );
+			if ( $size <= $max ) {
+				$content = (string) file_get_contents( $abs ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file.
+			}
+			return array_merge( $matches, $engine->scan( $content, FileTypes::UPLOADED ) );
+		}
+
+		if ( $size > $max ) {
+			return array( self::location_match( 'scan.too_large', 'info' ) );
+		}
+		$content = (string) file_get_contents( $abs ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file.
+		if ( FileTypes::PHP === $type && FileTypes::in_uploads( $path, $uploads ) && ! FileTypes::is_empty_php( $content ) ) {
+			$matches[] = self::location_match( 'location.php_in_uploads', 'high' );
+		}
+		return array_merge( $matches, $engine->scan( $content, $type ) );
+	}
+
+	/**
+	 * Match that is about where or what a file is, not about a line in it.
+	 *
+	 * @param string $rule_id  Rule ID.
+	 * @param string $severity Severity.
+	 * @return array
+	 */
+	private static function location_match( $rule_id, $severity ) {
+		return array(
+			'id'       => $rule_id,
+			'severity' => $severity,
+			'line'     => 0,
+			'excerpt'  => '',
+		);
+	}
+
+	/**
+	 * Checks the file of one finding again, outside of a scan, and closes the findings that no longer apply.
+	 *
+	 * The file index is left alone on purpose: the next scan still has to report the file as modified or deleted.
+	 *
+	 * @param array $finding Finding row.
+	 * @return string "resolved" when this finding was closed, "open" when it still applies, "unknown" when it could
+	 *                not be decided (unreadable file, or no core checksums).
+	 */
+	public static function recheck( array $finding ) {
+		$path    = $finding['path'];
+		$abs     = Paths::abs( $path );
+		$scan_id = (int) $finding['last_scan_id'];
+		$uploads = Paths::uploads_prefix();
+		clearstatcache( true, $abs );
+
+		if ( ! file_exists( $abs ) ) {
+			if ( 'core.missing' === $finding['rule_id'] ) {
+				return 'open';
+			}
+			Findings::resolve_deleted_path( $finding['path_hash'] );
+			return 'resolved';
+		}
+		if ( ! is_readable( $abs ) ) {
+			return 'unknown';
+		}
+
+		wp_raise_memory_limit( 'towerhound_scan' );
+		$size      = (int) filesize( $abs );
+		$sha       = self::sha256( $abs, $size );
+		$confirmed = array();
+		$official  = false;
+		$sets      = CoreChecksums::sets();
+
+		if ( ! empty( $sets ) ) {
+			$check    = self::check_core_file( new CoreIntegrity( $sets ), $path, $uploads );
+			$official = CoreIntegrity::OK === $check['verdict'];
+			if ( '' !== $check['rule'] ) {
+				Findings::record( $scan_id, $path, Findings::CATEGORY_INTEGRITY, $check['rule'], $check['severity'], 0, '', $sha );
+				$confirmed[] = $check['rule'];
+			}
+			Findings::resolve_except( $path, Findings::CATEGORY_INTEGRITY, $confirmed );
+		} elseif ( Findings::CATEGORY_INTEGRITY === $finding['category'] ) {
+			return 'unknown';
+		}
+
+		$confirmed = array();
+		if ( ! $official ) {
+			foreach ( self::match_file( $path, $size, self::engine(), $uploads, (int) Settings::get( 'scan_max_file_mb' ) * 1048576 ) as $m ) {
+				Findings::record( $scan_id, $path, Findings::CATEGORY_FILE, $m['id'], $m['severity'], $m['line'], $m['excerpt'], $sha );
+				$confirmed[] = $m['id'];
+			}
+		}
+		Findings::resolve_except( $path, Findings::CATEGORY_FILE, $confirmed );
+
+		$fresh = Findings::get( (int) $finding['id'] );
+		return $fresh && 'resolved' !== $fresh['status'] ? 'open' : 'resolved';
+	}
+
+	/**
+	 * Records a finding and counts it when it is new.
+	 *
+	 * @param array  $scan     Scan row.
+	 * @param string $path     Stored path.
+	 * @param string $category Category.
+	 * @param string $rule_id  Rule ID.
+	 * @param string $severity Severity.
+	 * @param string $sha      File hash.
+	 * @param int    $line     Line.
+	 * @param string $excerpt  Excerpt.
+	 */
+	private static function record( array &$scan, $path, $category, $rule_id, $severity, $sha, $line = 0, $excerpt = '' ) {
+		if ( Findings::record( $scan['id'], $path, $category, $rule_id, $severity, $line, $excerpt, $sha ) ) {
+			++$scan['findings_new'];
+		}
+	}
+
+	/**
+	 * Finishes the scan.
+	 *
+	 * @param array $scan Scan row.
+	 * @return array
+	 */
+	private static function finish( array $scan ) {
+		$scan['status']      = 'completed';
+		$scan['stage']       = 'done';
+		$scan['finished_at'] = time();
+		$scan['state']       = array();
+
+		// Changes taken over from an unfinished scan are part of this report, so the totals come from the rows.
+		foreach ( Scans::count_changes( $scan['id'] ) as $type => $count ) {
+			$scan[ 'files_' . $type ] = $count;
+		}
+		wp_clear_scheduled_hook( self::CRON_HOOK );
+		return $scan;
+	}
+
+	/**
+	 * Reads the start and the end of a file.
+	 *
+	 * @param string $abs  Absolute path.
+	 * @param int    $size File size.
+	 * @return string
+	 */
+	private static function peek( $abs, $size ) {
+		if ( $size <= 2 * self::MEDIA_PEEK ) {
+			return (string) @file_get_contents( $abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors,WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file, may vanish.
+		}
+		$head = (string) @file_get_contents( $abs, false, null, 0, self::MEDIA_PEEK ); // phpcs:ignore WordPress.PHP.NoSilencedErrors,WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file.
+		$tail = (string) @file_get_contents( $abs, false, null, $size - self::MEDIA_PEEK, self::MEDIA_PEEK ); // phpcs:ignore WordPress.PHP.NoSilencedErrors,WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file.
+		return $head . "\n" . $tail;
+	}
+
+	/**
+	 * SHA-256 of a file, empty for files above the hash limit or unreadable files.
+	 *
+	 * @param string $abs  Absolute path.
+	 * @param int    $size File size.
+	 * @return string
+	 */
+	private static function sha256( $abs, $size ) {
+		if ( $size > self::HASH_MAX_BYTES ) {
+			return '';
+		}
+		$sha = @hash_file( 'sha256', $abs ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- unreadable file.
+		return is_string( $sha ) ? $sha : '';
+	}
+
+	/**
+	 * Whether a stored path is excluded by the settings.
+	 *
+	 * @param string   $rel      Stored path.
+	 * @param string[] $excluded Excluded prefixes.
+	 * @return bool
+	 */
+	private static function is_excluded( $rel, array $excluded ) {
+		foreach ( $excluded as $prefix ) {
+			if ( $rel === $prefix || 0 === strpos( $rel, rtrim( $prefix, '/' ) . '/' ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Appends a line to the scan notes.
+	 *
+	 * @param string $notes Notes.
+	 * @param string $line  Line.
+	 * @return string
+	 */
+	private static function append_note( $notes, $line ) {
+		if ( '' === (string) $line ) {
+			return (string) $notes;
+		}
+		return '' === (string) $notes ? $line : $notes . "\n" . $line;
+	}
+
+	/**
+	 * Schedules the next cron slice unless one is already scheduled.
+	 *
+	 * @param int $delay Seconds.
+	 */
+	private static function schedule_tick( $delay ) {
+		if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
+			wp_schedule_single_event( time() + $delay, self::CRON_HOOK );
+		}
+	}
+
+	/**
+	 * Takes the slice lock. Expired locks (crashed slices) are replaced.
+	 *
+	 * @param int $ttl Seconds until the lock expires.
+	 * @return bool
+	 */
+	private static function lock( $ttl ) {
+		$expires = time() + $ttl;
+		if ( add_option( self::LOCK_OPTION, $expires, '', 'no' ) ) {
+			return true;
+		}
+		wp_cache_delete( self::LOCK_OPTION, 'options' );
+		$current = (int) get_option( self::LOCK_OPTION, 0 );
+		if ( $current > time() ) {
+			return false;
+		}
+		delete_option( self::LOCK_OPTION );
+		return add_option( self::LOCK_OPTION, $expires, '', 'no' );
+	}
+
+	/**
+	 * Releases the slice lock.
+	 */
+	private static function unlock() {
+		delete_option( self::LOCK_OPTION );
+	}
+}

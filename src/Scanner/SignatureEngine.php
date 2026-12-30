@@ -1,0 +1,427 @@
+<?php
+/**
+ * Pattern signature matching.
+ *
+ * @package TowerHound
+ */
+
+namespace TowerHound\Scanner;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Matches file contents against signature rules.
+ *
+ * Signatures are data, never code. Each one has literal anchors that are checked with stripos() first; the
+ * (more expensive) regular expression only runs when an anchor is present. A broken pattern disables its own
+ * signature instead of stopping the scan.
+ *
+ * A signature with the "code" scope describes a function call, so it is matched against the PHP code view of
+ * the file: comments, docblocks and the text of string literals are blanked out, which keeps documentation and
+ * the rule descriptions of other security tools from being reported as live code. Signatures without a scope
+ * ("raw") look at the bytes as they are, because what they look for usually sits inside strings.
+ */
+final class SignatureEngine {
+
+	const SEVERITIES = array( 'critical', 'high', 'medium', 'low', 'info' );
+
+	const SCOPE_RAW  = 'raw';
+	const SCOPE_CODE = 'code';
+
+	/**
+	 * Files up to this size are always tokenized. Larger files are tokenized only when the memory limit leaves
+	 * room for the token list (measured at 26 to 36 times the file size).
+	 */
+	const CODE_VIEW_MAX_BYTES = 524288;
+
+	/**
+	 * Memory reserved per byte of source when a large file is tokenized.
+	 */
+	const TOKEN_MEMORY_FACTOR = 48;
+
+	/**
+	 * Functions whose arguments are executed as PHP code. String literals passed to them stay in the code view.
+	 */
+	const CODE_RUNNERS = array( 'assert', 'create_function' );
+
+	/**
+	 * Valid signatures.
+	 *
+	 * @var array[]
+	 */
+	private $signatures = array();
+
+	/**
+	 * Version of the signature set.
+	 *
+	 * @var string
+	 */
+	private $version;
+
+	/**
+	 * IDs of signatures that were dropped because they are invalid.
+	 *
+	 * @var string[]
+	 */
+	private $invalid = array();
+
+	/**
+	 * Loads the bundled signature file.
+	 *
+	 * @param string $file JSON file.
+	 * @return self
+	 */
+	public static function from_file( $file ) {
+		$data = is_readable( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local bundled file.
+		if ( ! is_array( $data ) ) {
+			$data = array();
+		}
+		return new self( $data );
+	}
+
+	/**
+	 * Constructor.
+	 *
+	 * @param array $data Decoded signature set: {version, signatures: [{id, title, severity, targets, anchors, pattern, scope}]}.
+	 */
+	public function __construct( array $data ) {
+		$this->version = isset( $data['version'] ) ? (string) $data['version'] : '0';
+		$list          = isset( $data['signatures'] ) && is_array( $data['signatures'] ) ? $data['signatures'] : array();
+
+		foreach ( $list as $sig ) {
+			if ( ! is_array( $sig ) || empty( $sig['id'] ) || empty( $sig['pattern'] ) || empty( $sig['anchors'] ) || empty( $sig['targets'] ) ) {
+				continue;
+			}
+			// preg_match returns false for an invalid pattern; such a signature is skipped.
+			if ( false === @preg_match( $sig['pattern'], '' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors -- validating untrusted pattern data.
+				$this->invalid[] = (string) $sig['id'];
+				continue;
+			}
+			$this->signatures[] = array(
+				'id'       => (string) $sig['id'],
+				'title'    => isset( $sig['title'] ) ? (string) $sig['title'] : (string) $sig['id'],
+				'severity' => in_array( isset( $sig['severity'] ) ? $sig['severity'] : '', self::SEVERITIES, true ) ? $sig['severity'] : 'medium',
+				'targets'  => array_map( 'strval', (array) $sig['targets'] ),
+				'anchors'  => array_map( 'strval', (array) $sig['anchors'] ),
+				'pattern'  => (string) $sig['pattern'],
+				'scope'    => isset( $sig['scope'] ) && self::SCOPE_CODE === $sig['scope'] ? self::SCOPE_CODE : self::SCOPE_RAW,
+			);
+		}
+	}
+
+	/**
+	 * Version of the signature set.
+	 *
+	 * @return string
+	 */
+	public function version() {
+		return $this->version;
+	}
+
+	/**
+	 * Number of usable signatures.
+	 *
+	 * @return int
+	 */
+	public function count() {
+		return count( $this->signatures );
+	}
+
+	/**
+	 * IDs of invalid signatures.
+	 *
+	 * @return string[]
+	 */
+	public function invalid() {
+		return $this->invalid;
+	}
+
+	/**
+	 * Returns the signature with the given ID, or null.
+	 *
+	 * @param string $id Signature ID.
+	 * @return array|null
+	 */
+	public function get( $id ) {
+		foreach ( $this->signatures as $sig ) {
+			if ( $sig['id'] === $id ) {
+				return $sig;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Titles of all usable signatures.
+	 *
+	 * @return string[] Signature ID => title.
+	 */
+	public function titles() {
+		return array_column( $this->signatures, 'title', 'id' );
+	}
+
+	/**
+	 * Scans content and returns one match per matching signature.
+	 *
+	 * @param string $content File content.
+	 * @param string $target  File target (FileTypes constant).
+	 * @return array[] List of {id, title, severity, line, excerpt}.
+	 */
+	public function scan( $content, $target ) {
+		$matches = array();
+		if ( '' === $content ) {
+			return $matches;
+		}
+
+		$is_php = FileTypes::PHP === $target || FileTypes::UPLOADED === $target;
+		$code   = false; // Not built yet; null when the file cannot be tokenized.
+
+		foreach ( $this->signatures as $sig ) {
+			if ( ! in_array( $target, $sig['targets'], true ) && ! in_array( 'any', $sig['targets'], true ) ) {
+				continue;
+			}
+			if ( ! $this->has_anchor( $content, $sig['anchors'] ) ) {
+				continue;
+			}
+			$subject  = $content;
+			$fallback = false;
+			if ( $is_php && self::SCOPE_CODE === $sig['scope'] ) {
+				if ( false === $code ) {
+					$code = self::code_view( $content );
+				}
+				if ( null === $code ) {
+					$fallback = true;
+				} else {
+					$subject = $code;
+				}
+			}
+			$m = self::first_match( $sig['pattern'], $subject, $fallback );
+			if ( null === $m ) {
+				continue;
+			}
+			$offset = $m[1];
+			// The code view has the same length and line breaks as the file, so the excerpt comes from the file.
+			$matches[] = array(
+				'id'       => $sig['id'],
+				'title'    => $sig['title'],
+				'severity' => $sig['severity'],
+				'line'     => substr_count( $content, "\n", 0, $offset ) + 1,
+				'excerpt'  => self::excerpt( (string) substr( $content, $offset, strlen( $m[0] ) ) ),
+			);
+		}
+		return $matches;
+	}
+
+	/**
+	 * First match of a pattern as [text, offset], or null.
+	 *
+	 * In fallback mode (a PHP file that could not be tokenized) matches on comment lines, which start with
+	 * "//", "#", "*" or a comment opener, are skipped.
+	 *
+	 * @param string $pattern       Pattern.
+	 * @param string $subject       Subject.
+	 * @param bool   $skip_comments Skip matches on comment lines.
+	 * @return array|null
+	 */
+	private static function first_match( $pattern, $subject, $skip_comments ) {
+		if ( ! $skip_comments ) {
+			$found = @preg_match( $pattern, $subject, $m, PREG_OFFSET_CAPTURE ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- a backtrack limit error only skips this signature.
+			return 1 === $found ? $m[0] : null;
+		}
+		$found = @preg_match_all( $pattern, $subject, $all, PREG_OFFSET_CAPTURE ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- a backtrack limit error only skips this signature.
+		if ( ! $found ) {
+			return null;
+		}
+		foreach ( $all[0] as $m ) {
+			$start  = 0 === $m[1] ? false : strrpos( $subject, "\n", $m[1] - strlen( $subject ) - 1 );
+			$start  = false === $start ? 0 : $start + 1;
+			$prefix = (string) substr( $subject, $start, $m[1] - $start );
+			if ( ! preg_match( '~^\s*(?://|#|\*|/\*)~', $prefix ) ) {
+				return $m;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Whether a source of the given size can be tokenized within the memory limit.
+	 *
+	 * @param int    $size         Source size in bytes.
+	 * @param string $memory_limit The memory_limit setting, such as "256M" or "-1".
+	 * @param int    $usage        Memory in use.
+	 * @return bool
+	 */
+	public static function fits_in_memory( $size, $memory_limit, $usage ) {
+		if ( $size <= self::CODE_VIEW_MAX_BYTES ) {
+			return true;
+		}
+		$limit = self::to_bytes( $memory_limit );
+		if ( $limit <= 0 ) {
+			return true; // No limit.
+		}
+		return $size * self::TOKEN_MEMORY_FACTOR < ( $limit - $usage ) / 2;
+	}
+
+	/**
+	 * Converts a php.ini size ("128M", "1G", "-1") to bytes.
+	 *
+	 * @param string $value Value.
+	 * @return int
+	 */
+	private static function to_bytes( $value ) {
+		$value = strtolower( trim( (string) $value ) );
+		$bytes = (int) $value;
+		$unit  = substr( $value, -1 );
+		if ( 'g' === $unit ) {
+			$bytes *= 1073741824;
+		} elseif ( 'm' === $unit ) {
+			$bytes *= 1048576;
+		} elseif ( 'k' === $unit ) {
+			$bytes *= 1024;
+		}
+		return $bytes;
+	}
+
+	/**
+	 * PHP source with comments and the text of string literals replaced by spaces.
+	 *
+	 * The result has exactly the same length and line breaks as the input, so offsets and line numbers stay
+	 * valid. Kept as they are:
+	 * - all code tokens, including variables interpolated into strings and backtick (shell) expressions;
+	 * - string literals used as array keys, such as $_SERVER['HTTP_X'] or $_FILES['f']['name'] (but not the
+	 *   first element of a short array literal);
+	 * - string literals inside the argument list of a construct that runs PHP code (the eval language
+	 *   construct, assert, create_function), because that text is executed;
+	 * - text outside the PHP tags, because a server with short_open_tag enabled may execute it.
+	 *
+	 * Returns null without the tokenizer extension or when the memory limit leaves no room for a large file.
+	 *
+	 * @param string $source PHP source.
+	 * @return string|null
+	 */
+	public static function code_view( $source ) {
+		if ( false === strpos( $source, '<?' ) ) {
+			return $source; // No PHP code at all.
+		}
+		if ( ! function_exists( 'token_get_all' ) || ! self::fits_in_memory( strlen( $source ), (string) ini_get( 'memory_limit' ), memory_get_usage() ) ) {
+			return null;
+		}
+
+		$tokens       = @token_get_all( $source ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- broken or binary input only produces warnings.
+		$out          = '';
+		$depth        = 0;      // Parenthesis depth.
+		$runner_depth = array(); // Depths at which a code-running argument list was opened.
+		$runner_next  = false;  // The next "(" opens such an argument list.
+		$prev         = '';     // Previous significant token text.
+		$prev_name    = false;  // The previous significant token was a variable or a name.
+		$index_open   = false;  // The last "[" indexes a value (not a short array literal).
+
+		foreach ( $tokens as $token ) {
+			if ( is_string( $token ) ) {
+				if ( '(' === $token ) {
+					++$depth;
+					if ( $runner_next ) {
+						$runner_depth[] = $depth;
+					}
+				} elseif ( '[' === $token ) {
+					$index_open = $prev_name || in_array( $prev, array( ']', ')', '}' ), true );
+				} elseif ( ')' === $token ) {
+					if ( ! empty( $runner_depth ) && end( $runner_depth ) === $depth ) {
+						array_pop( $runner_depth );
+					}
+					$depth = max( 0, $depth - 1 );
+				}
+				$runner_next = false;
+				$prev        = $token;
+				$prev_name   = false;
+				$out        .= $token;
+				continue;
+			}
+
+			list( $id, $text ) = $token;
+
+			if ( T_WHITESPACE === $id ) {
+				$out .= $text;
+				continue;
+			}
+			if ( T_COMMENT === $id || T_DOC_COMMENT === $id ) {
+				$out .= self::blank( $text );
+				continue;
+			}
+
+			if ( T_CONSTANT_ENCAPSED_STRING === $id || T_ENCAPSED_AND_WHITESPACE === $id ) {
+				$keep = ! empty( $runner_depth ) || ( T_CONSTANT_ENCAPSED_STRING === $id && '[' === $prev && $index_open );
+				$out .= $keep ? $text : self::blank( $text );
+			} else {
+				$out .= $text;
+			}
+
+			$runner_next = T_EVAL === $id || self::is_runner_name( $id, $text );
+			$prev        = $text;
+			$prev_name   = T_VARIABLE === $id || T_STRING === $id;
+		}
+
+		unset( $tokens );
+		// The tokenizer never drops bytes; if it did, the line-based fallback is used.
+		return strlen( $out ) === strlen( $source ) ? $out : null;
+	}
+
+	/**
+	 * Whether a token names a function that runs its argument as PHP code.
+	 *
+	 * @param int    $id   Token ID.
+	 * @param string $text Token text.
+	 * @return bool
+	 */
+	private static function is_runner_name( $id, $text ) {
+		$names = array( T_STRING );
+		if ( defined( 'T_NAME_FULLY_QUALIFIED' ) ) {
+			$names[] = T_NAME_FULLY_QUALIFIED;
+		}
+		return in_array( $id, $names, true ) && in_array( strtolower( ltrim( $text, '\\' ) ), self::CODE_RUNNERS, true );
+	}
+
+	/**
+	 * Replaces every byte except line breaks with a space.
+	 *
+	 * @param string $text Text.
+	 * @return string
+	 */
+	private static function blank( $text ) {
+		return (string) preg_replace( '/[^\n]/', ' ', $text );
+	}
+
+	/**
+	 * Whether any anchor occurs in the content (case-insensitive).
+	 *
+	 * @param string   $content Content.
+	 * @param string[] $anchors Literal anchors.
+	 * @return bool
+	 */
+	private function has_anchor( $content, array $anchors ) {
+		foreach ( $anchors as $anchor ) {
+			if ( '' !== $anchor && false !== stripos( $content, $anchor ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Shortens matched text for display, keeping it single-line and valid UTF-8.
+	 *
+	 * @param string $text Matched text.
+	 * @return string
+	 */
+	public static function excerpt( $text ) {
+		$text = preg_replace( '/\s+/', ' ', $text );
+		if ( strlen( $text ) > 160 ) {
+			$text = substr( $text, 0, 160 ) . '...';
+		}
+		// Matched bytes can be binary; keep only valid UTF-8 so the database and the UI never choke on them.
+		if ( function_exists( 'mb_convert_encoding' ) ) {
+			$text = mb_convert_encoding( $text, 'UTF-8', 'UTF-8' );
+		}
+		return (string) $text;
+	}
+}
